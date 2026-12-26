@@ -8,7 +8,7 @@
   <a href="https://github.com/Rickyevo/campus-net-guard/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-v2.0.0-FEF08A?style=flat-square&logo=github&logoColor=FEF08A&labelColor=1F2937" alt="Release v2.0.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-BAE6FD?style=flat-square&labelColor=1F2937" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Rust-Zero%20Deps-FBCFE8?style=flat-square&logo=rust&logoColor=FFFFFF&labelColor=1F2937" alt="Rust Zero Deps" />
-  <img src="https://img.shields.io/badge/Size-~534%20KB%20Static-BBF7D0?style=flat-square&labelColor=1F2937" alt="~534 KB Static" />
+  <img src="https://img.shields.io/badge/Size-~558%20KB%20Static-BBF7D0?style=flat-square&labelColor=1F2937" alt="~558 KB Static" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-FDFBF5?style=flat-square&labelColor=1F2937" alt="MIT License" /></a>
 </p>
 
@@ -44,7 +44,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>🔁 防踢下线自愈 · 智能不打断</h3>
-      断网立即重置长连接与 <code>AC_ID</code> 缓存；配置「备用 Wi-Fi」后，连续 2 次重连或核验失败会自动切换过去（不认证）再切回首选 Wi-Fi 刷新 AC/DHCP。默认仅在断网时切回校园网，支持忽略列表。
+      连续 2 次重连或核验失败后先<strong>开关一次 Wi-Fi</strong> 刷新网卡会话；若仍失败且配置了「备用 Wi-Fi」，再切换过去（不认证）并切回首选 Wi-Fi 刷新 AC/DHCP。默认仅在断网时切回校园网，支持忽略列表。
     </td>
     <td width="50%" valign="top">
       <h3>🎨 轻手绘板书风 · 极低常驻内存</h3>
@@ -78,7 +78,7 @@
 
 | 指标 | 实测表现 |
 | :--- | :---: |
-| **单文件体积** | **`~438 KB`**（动态 CRT）/ **`~534 KB`**（静态独立版） |
+| **单文件体积** | **`~438 KB`**（动态 CRT）/ **`~558 KB`**（静态独立版） |
 | **后台进程数** | **`1 个原生进程`** |
 | **静默托盘 RSS（未打开界面）** | **`~0.52 MB`**（工作集裁剪） |
 | **静默托盘私有内存（未打开界面）** | **`~2.70 MB`** |

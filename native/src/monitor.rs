@@ -423,6 +423,7 @@ impl Monitor {
         let mut online_since = String::new();
         let mut trimmed_for_idle = false;
         let mut consecutive_auth_fails: u32 = 0;
+        let mut recovery_stage: u8 = 0; // 0=normal(2 fails->toggle Wi-Fi), 1=post-toggle(1 fail->bounce SSID), 2=post-bounce
 
         while !self.stop.load(Ordering::Acquire) {
             let mask = self.wake.take_mask();
@@ -433,6 +434,7 @@ impl Monitor {
 
             if (mask & (1 << (WakeReason::Manual as u32))) != 0 {
                 consecutive_auth_fails = 0;
+                recovery_stage = 0;
             }
             if is_wake {
                 // Short event-interruptible settle window — returns instantly once WLAN/IP fires
@@ -440,6 +442,7 @@ impl Monitor {
                 backoff_sec = 3;
                 last_online = None;
                 consecutive_auth_fails = 0;
+                recovery_stage = 0;
             } else if is_net_ev {
                 backoff_sec = 3;
             }
@@ -477,6 +480,7 @@ impl Monitor {
                     &mut backoff_sec,
                     &mut online_since,
                     &mut consecutive_auth_fails,
+                    &mut recovery_stage,
                 );
                 if let Some(ms) = next_ms {
                     wait_ms = ms;
@@ -506,6 +510,7 @@ impl Monitor {
         backoff_sec: &mut u32,
         online_since: &mut String,
         consecutive_auth_fails: &mut u32,
+        recovery_stage: &mut u8,
     ) -> Option<u32> {
         let (host, _) = parse_portal_host_port(&cfg.portal_url);
         let mut wifi = self.wlan.query_status();
@@ -558,6 +563,7 @@ impl Monitor {
             *last_online = Some(true);
             *backoff_sec = 3;
             *consecutive_auth_fails = 0;
+            *recovery_stage = 0;
 
             if let Some(info) = verified_portal {
                 *last_portal_poll = Instant::now();
@@ -754,6 +760,7 @@ impl Monitor {
                 *online_since = now_str();
                 *backoff_sec = 3;
                 *consecutive_auth_fails = 0;
+                *recovery_stage = 0;
                 self.storage.record_event("online", "已恢复", &wifi.ssid, &local_ip, None, &format!("连接 Wi-Fi 后直接联网；{}", rep.summary));
                 self.update_snap(|s| {
                     s.state = "online";
@@ -832,6 +839,7 @@ impl Monitor {
                 *last_online = Some(true);
                 *backoff_sec = 3;
                 *consecutive_auth_fails = 0;
+                *recovery_stage = 0;
                 *online_since = now_str();
                 *last_portal_poll = Instant::now();
                 let info = last_rep.user_info;
@@ -877,24 +885,17 @@ impl Monitor {
                 Some(total_ms),
                 &detail,
             );
-            if attempt >= 2 && cfg.wifi_enabled && wifi.has_adapter && !primary_trimmed.is_empty() {
-                if let Some(bounce_ssid) = cfg
-                    .backup_wifis
-                    .iter()
-                    .map(|s| s.trim())
-                    .find(|s| !s.is_empty() && *s != primary_trimmed)
-                {
-                    *consecutive_auth_fails = 0;
-                    if self.bounce_wifi_to_refresh(cfg, bounce_ssid, primary_trimmed, &host) {
-                        self.srun.reset_connection();
-                        *backoff_sec = 3;
-                        self.update_snap(|s| {
-                            s.state = "connecting";
-                            s.status_text = format!("已从 {} 切回 {}，立即重新认证并验证...", bounce_ssid, primary_trimmed);
-                        });
-                        return Some(600);
-                    }
-                }
+            if let Some(next_ms) = self.try_escalated_recovery(
+                cfg,
+                &wifi,
+                primary_trimmed,
+                &host,
+                attempt,
+                consecutive_auth_fails,
+                recovery_stage,
+                backoff_sec,
+            ) {
+                return Some(next_ms);
             }
             let wait = 3;
             self.update_snap(|s| {
@@ -939,27 +940,20 @@ impl Monitor {
             return None;
         }
 
-        // Recovery strategy: after 2 consecutive failed reconnects, if a backup Wi-Fi is configured,
-        // hop to it (without authenticating) and bounce back to primary_wifi to clear stale AC/DHCP state.
-        if attempt >= 2 && cfg.wifi_enabled && wifi.has_adapter && !primary_trimmed.is_empty() {
-            if let Some(bounce_ssid) = cfg
-                .backup_wifis
-                .iter()
-                .map(|s| s.trim())
-                .find(|s| !s.is_empty() && *s != primary_trimmed)
-            {
-                *consecutive_auth_fails = 0;
-                let bounced = self.bounce_wifi_to_refresh(cfg, bounce_ssid, primary_trimmed, &host);
-                if bounced {
-                    self.srun.reset_connection();
-                    *backoff_sec = 3;
-                    self.update_snap(|s| {
-                        s.state = "connecting";
-                        s.status_text = format!("已从 {} 切回 {}，立即重新认证...", bounce_ssid, primary_trimmed);
-                    });
-                    return Some(600);
-                }
-            }
+        // Recovery ladder:
+        // 1) After 2 consecutive failures: toggle Wi-Fi software radio OFF & back ON once
+        // 2) If re-auth still fails: hop to backup Wi-Fi (no auth) and bounce back to primary_wifi
+        if let Some(next_ms) = self.try_escalated_recovery(
+            cfg,
+            &wifi,
+            primary_trimmed,
+            &host,
+            attempt,
+            consecutive_auth_fails,
+            recovery_stage,
+            backoff_sec,
+        ) {
+            return Some(next_ms);
         }
 
         let wait = if res.code == "E2532" || res.code == "speed_limit_error" {
@@ -977,6 +971,164 @@ impl Monitor {
             s.last_error = detail;
         });
         Some(wait * 1000)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_escalated_recovery(
+        &self,
+        cfg: &Config,
+        wifi: &crate::wifi::WifiStatus,
+        primary_trimmed: &str,
+        host: &str,
+        attempt: u32,
+        consecutive_auth_fails: &mut u32,
+        recovery_stage: &mut u8,
+        backoff_sec: &mut u32,
+    ) -> Option<u32> {
+        if !cfg.wifi_enabled || !wifi.has_adapter {
+            return None;
+        }
+        let mut toggle_just_failed = false;
+        // Stage 0 -> after 2 failed attempts: toggle Wi-Fi OFF & back ON once
+        if *recovery_stage == 0 && attempt >= 2 {
+            *recovery_stage = 1;
+            if self.cycle_wifi_radio(cfg, &wifi.interface_guid, primary_trimmed, host) {
+                *consecutive_auth_fails = 0;
+                self.srun.reset_connection();
+                *backoff_sec = 3;
+                self.update_snap(|s| {
+                    s.state = "connecting";
+                    s.status_text = "开关 Wi-Fi 刷新完成，立即重新认证并验证...".into();
+                });
+                return Some(600);
+            }
+            toggle_just_failed = true;
+        }
+
+        // Stage 1 -> after post-toggle re-auth fails (or toggle unavailable): bounce via backup Wi-Fi
+        if *recovery_stage == 1 && (attempt >= 1 || toggle_just_failed) && !primary_trimmed.is_empty() {
+            if let Some(bounce_ssid) = cfg
+                .backup_wifis
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty() && *s != primary_trimmed)
+            {
+                *consecutive_auth_fails = 0;
+                *recovery_stage = 2;
+                if self.bounce_wifi_to_refresh(cfg, bounce_ssid, primary_trimmed, host) {
+                    self.srun.reset_connection();
+                    *backoff_sec = 3;
+                    self.update_snap(|s| {
+                        s.state = "connecting";
+                        s.status_text = format!("已从 {} 切回 {}，立即重新认证并验证...", bounce_ssid, primary_trimmed);
+                    });
+                    return Some(600);
+                }
+            } else {
+                *recovery_stage = 0;
+            }
+        } else if *recovery_stage >= 2 && attempt >= 1 {
+            *recovery_stage = 0;
+        }
+        None
+    }
+
+    fn cycle_wifi_radio(
+        &self,
+        cfg: &Config,
+        guid: &crate::ffi::GUID,
+        primary_ssid: &str,
+        portal_host: &str,
+    ) -> bool {
+        self.storage.record_event(
+            "wifi_bounce",
+            "开关刷新",
+            primary_ssid,
+            "",
+            None,
+            "连续 2 次重连失败，先关闭再重新打开 Wi-Fi 刷新网卡会话",
+        );
+        self.update_snap(|s| {
+            s.state = "connecting";
+            s.status_text = "重连失败2次，正在关闭并重开 Wi-Fi 刷新...".into();
+        });
+        let t0 = Instant::now();
+        match self.wlan.disable_software_radio(guid) {
+            Ok(true) => {
+                let off_deadline = Instant::now() + Duration::from_millis(2500);
+                while Instant::now() < off_deadline && !self.stop.load(Ordering::Acquire) {
+                    let rs = self.wlan.query_radio_state(guid);
+                    if rs.query_ok && rs.any_sw_off {
+                        break;
+                    }
+                    let _ = self.wake.wait_ms(200);
+                }
+                let _ = self.wake.wait_ms(900); // let AP drop stale association cleanly
+            }
+            Ok(false) => {
+                // Already OFF — proceed directly to turning it back ON
+            }
+            Err(e) => {
+                self.storage.record_event("wifi_fail", "开关失败", primary_ssid, "", None, &e);
+                return false;
+            }
+        }
+
+        // Always attempt to turn Wi-Fi back ON unconditionally (even if stop arrived mid-toggle)
+        let on_res = self.ensure_wifi_radio_on(guid);
+        if let Err(e) = on_res {
+            self.storage.record_event("wifi_fail", "恢复开启失败", primary_ssid, "", None, &e);
+            return false;
+        }
+
+        // Reconnect to primary_ssid (or let Windows AutoConfig reconnect when primary_ssid is empty)
+        let (ok, ip, sig) = if !primary_ssid.is_empty() {
+            self.update_snap(|s| {
+                s.state = "connecting";
+                s.status_text = format!("Wi-Fi 已重开，正在连接 {}...", primary_ssid);
+            });
+            self.connect_and_wait_ssid(
+                guid,
+                primary_ssid,
+                portal_host,
+                (cfg.wifi_wait_sec.max(6) as u64) * 1000,
+                2500,
+            )
+        } else {
+            let dl = Instant::now() + Duration::from_millis(4500);
+            let mut got = (false, String::new(), 0);
+            while Instant::now() < dl && !self.stop.load(Ordering::Acquire) {
+                let st = self.wlan.query_status();
+                if st.connected {
+                    got = (true, get_local_ip_toward(portal_host), st.signal);
+                    break;
+                }
+                let _ = self.wake.wait_ms(250);
+            }
+            got
+        };
+        let ms = t0.elapsed().as_millis() as u64;
+        if ok {
+            self.storage.record_event(
+                "wifi_connect",
+                "已重连",
+                primary_ssid,
+                &ip,
+                Some(ms),
+                &format!("开关 Wi-Fi 刷新后已重连 (信号 {}%)，准备重新认证", sig),
+            );
+            true
+        } else {
+            self.storage.record_event(
+                "wifi_fail",
+                "失败",
+                primary_ssid,
+                "",
+                Some(ms),
+                "开关 Wi-Fi 后重连超时",
+            );
+            false
+        }
     }
 
     fn ensure_wifi_radio_on(&self, guid: &crate::ffi::GUID) -> Result<bool, String> {

@@ -24,6 +24,7 @@ pub struct RadioStatus {
     pub any_sw_off: bool,
     pub any_hw_off: bool,
     pub off_phy_indices: Vec<u32>,
+    pub on_phy_indices: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -162,6 +163,7 @@ impl WlanEngine {
                 any_sw_off: false,
                 any_hw_off: false,
                 off_phy_indices: Vec::new(),
+                on_phy_indices: Vec::new(),
             };
             for i in 0..n {
                 let phy = rs.PhyRadioState[i];
@@ -171,6 +173,8 @@ impl WlanEngine {
                 if phy.dot11SoftwareRadioState == DOT11_RADIO_STATE_OFF {
                     out.any_sw_off = true;
                     out.off_phy_indices.push(phy.dwPhyIndex);
+                } else {
+                    out.on_phy_indices.push(phy.dwPhyIndex);
                 }
             }
             out
@@ -224,6 +228,51 @@ impl WlanEngine {
             Ok(true)
         } else {
             Err(format!("开启 Wi-Fi 开关失败 (code={})，请检查飞行模式或系统权限", last_err))
+        }
+    }
+
+    /// Turn software radio OFF for every PHY currently ON (used before turning back ON to refresh NIC/session).
+    /// Returns Ok(true) if at least one PHY was turned OFF, Ok(false) if already OFF.
+    pub fn disable_software_radio(&self, guid: &GUID) -> Result<bool, String> {
+        let h = *self.handle.lock().unwrap();
+        if h.is_null() {
+            return Err("WLAN 服务句柄不可用".into());
+        }
+        let rs = self.query_radio_state(guid);
+        if !rs.query_ok {
+            return Err("查询 Wi-Fi 无线电状态失败".into());
+        }
+        if rs.on_phy_indices.is_empty() {
+            return Ok(false);
+        }
+        let mut disabled_any = false;
+        let mut last_err = 0u32;
+        for phy_idx in rs.on_phy_indices {
+            let desired = WLAN_PHY_RADIO_STATE {
+                dwPhyIndex: phy_idx,
+                dot11SoftwareRadioState: DOT11_RADIO_STATE_OFF,
+                dot11HardwareRadioState: 0,
+            };
+            let rc = unsafe {
+                WlanSetInterface(
+                    h,
+                    guid,
+                    WLAN_INTF_OPCODE_RADIO_STATE,
+                    std::mem::size_of::<WLAN_PHY_RADIO_STATE>() as u32,
+                    &desired as *const _ as *const c_void,
+                    ptr::null_mut(),
+                )
+            };
+            if rc == 0 {
+                disabled_any = true;
+            } else {
+                last_err = rc;
+            }
+        }
+        if disabled_any {
+            Ok(true)
+        } else {
+            Err(format!("关闭 Wi-Fi 开关失败 (code={})", last_err))
         }
     }
 
