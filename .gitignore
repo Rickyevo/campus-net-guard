@@ -1,0 +1,22 @@
+# Build outputs
+native/target/
+build/
+dist/
+*.exe
+*.pdb
+*.res
+
+# Local runtime data & logs (never commit personal credentials or history)
+config.json
+stats.json
+history.jsonl
+*.log
+*.csv
+*.tmp
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

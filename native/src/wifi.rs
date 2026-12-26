@@ -1,0 +1,339 @@
+//! Zero-subprocess native Windows WLAN engine (wlanapi.dll) with kernel push notifications.
+
+use crate::ffi::{
+    self, WlanCloseHandle, WlanConnect, WlanEnumInterfaces, WlanFreeMemory,
+    WlanGetAvailableNetworkList, WlanGetProfileList, WlanOpenHandle, WlanQueryInterface,
+    WlanRegisterNotification, DOT11_BSS_TYPE_INFRASTRUCTURE, GUID, HANDLE,
+    WLAN_ACM_CONNECTION_COMPLETE, WLAN_ACM_DISCONNECTED, WLAN_ACM_INTERFACE_ARRIVAL,
+    WLAN_ACM_INTERFACE_REMOVAL, WLAN_ACM_NETWORK_AVAILABLE, WLAN_AVAILABLE_NETWORK_LIST,
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE_PROFILE, WLAN_CONNECTION_PARAMETERS,
+    WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE_CONNECTED, WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+    WLAN_NOTIFICATION_DATA, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
+    WLAN_PROFILE_INFO_LIST,
+};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Default)]
+pub struct WifiStatus {
+    pub has_adapter: bool,
+    pub connected: bool,
+    pub interface_guid: GUID,
+    pub ssid: String,
+    #[allow(dead_code)]
+    pub profile: String,
+    pub signal: u32,
+}
+
+pub struct WlanEngine {
+    handle: Mutex<HANDLE>,
+    notify_ctx: Mutex<usize>, // leaked Box<NotifyCallback> pointer cleaned on drop
+}
+
+type NotifyFn = Box<dyn Fn(u32) + Send + Sync>;
+
+unsafe extern "system" fn wlan_cb(data: *mut WLAN_NOTIFICATION_DATA, ctx: *mut c_void) {
+    if data.is_null() || ctx.is_null() {
+        return;
+    }
+    let d = &*data;
+    if d.NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM {
+        return;
+    }
+    match d.NotificationCode {
+        WLAN_ACM_CONNECTION_COMPLETE
+        | WLAN_ACM_DISCONNECTED
+        | WLAN_ACM_INTERFACE_ARRIVAL
+        | WLAN_ACM_INTERFACE_REMOVAL
+        | WLAN_ACM_NETWORK_AVAILABLE => {
+            let cb = &*(ctx as *const NotifyFn);
+            cb(d.NotificationCode);
+        }
+        _ => {}
+    }
+}
+
+impl WlanEngine {
+    pub fn new() -> Self {
+        let mut neg: u32 = 0;
+        let mut h: HANDLE = ptr::null_mut();
+        let ok = unsafe { WlanOpenHandle(2, ptr::null_mut(), &mut neg, &mut h) };
+        if ok != 0 {
+            h = ptr::null_mut();
+        }
+        Self {
+            handle: Mutex::new(h),
+            notify_ctx: Mutex::new(0),
+        }
+    }
+
+    pub fn register_notifications<F>(&self, callback: F)
+    where
+        F: Fn(u32) + Send + Sync + 'static,
+    {
+        let h = *self.handle.lock().unwrap();
+        if h.is_null() {
+            return;
+        }
+        let boxed: Box<NotifyFn> = Box::new(Box::new(callback));
+        let raw = Box::into_raw(boxed) as *mut c_void;
+        let mut prev: u32 = 0;
+        let rc = unsafe {
+            WlanRegisterNotification(
+                h,
+                WLAN_NOTIFICATION_SOURCE_ACM,
+                1,
+                Some(wlan_cb),
+                raw,
+                ptr::null_mut(),
+                &mut prev,
+            )
+        };
+        if rc == 0 {
+            let mut slot = self.notify_ctx.lock().unwrap();
+            *slot = raw as usize;
+        } else {
+            unsafe { drop(Box::from_raw(raw as *mut NotifyFn)) };
+        }
+    }
+
+    fn primary_interface(&self, h: HANDLE) -> Option<(GUID, u32)> {
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = ptr::null_mut();
+        let rc = unsafe { WlanEnumInterfaces(h, ptr::null_mut(), &mut list_ptr) };
+        if rc != 0 || list_ptr.is_null() {
+            return None;
+        }
+        let res = unsafe {
+            let count = (*list_ptr).dwNumberOfItems as usize;
+            if count == 0 {
+                None
+            } else {
+                let first = &*(*list_ptr).InterfaceInfo.as_ptr();
+                Some((first.InterfaceGuid, first.isState))
+            }
+        };
+        unsafe { WlanFreeMemory(list_ptr as *mut c_void) };
+        res
+    }
+
+    pub fn query_status(&self) -> WifiStatus {
+        let h = *self.handle.lock().unwrap();
+        if h.is_null() {
+            return WifiStatus::default();
+        }
+        let Some((guid, state)) = self.primary_interface(h) else {
+            return WifiStatus::default();
+        };
+        if state != WLAN_INTERFACE_STATE_CONNECTED {
+            return WifiStatus {
+                has_adapter: true,
+                connected: false,
+                interface_guid: guid,
+                ..Default::default()
+            };
+        }
+        let mut data_size: u32 = 0;
+        let mut data_ptr: *mut c_void = ptr::null_mut();
+        let mut op_type: u32 = 0;
+        let rc = unsafe {
+            WlanQueryInterface(
+                h,
+                &guid,
+                WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                ptr::null_mut(),
+                &mut data_size,
+                &mut data_ptr,
+                &mut op_type,
+            )
+        };
+        if rc != 0 || data_ptr.is_null() {
+            return WifiStatus {
+                has_adapter: true,
+                connected: false,
+                interface_guid: guid,
+                ..Default::default()
+            };
+        }
+        let status = unsafe {
+            let conn = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+            let ssid_len = (conn.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize).min(32);
+            let ssid = String::from_utf8_lossy(
+                &conn.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len],
+            )
+            .into_owned();
+            let profile = ffi::from_wide_slice(&conn.strProfileName);
+            WifiStatus {
+                has_adapter: true,
+                connected: conn.isState == WLAN_INTERFACE_STATE_CONNECTED,
+                interface_guid: guid,
+                ssid,
+                profile,
+                signal: conn.wlanAssociationAttributes.wlanSignalQuality,
+            }
+        };
+        unsafe { WlanFreeMemory(data_ptr) };
+        status
+    }
+
+    pub fn list_saved_profiles(&self) -> Vec<String> {
+        let h = *self.handle.lock().unwrap();
+        if h.is_null() {
+            return Vec::new();
+        }
+        let Some((guid, _)) = self.primary_interface(h) else {
+            return Vec::new();
+        };
+        let mut list_ptr: *mut WLAN_PROFILE_INFO_LIST = ptr::null_mut();
+        let rc = unsafe { WlanGetProfileList(h, &guid, ptr::null_mut(), &mut list_ptr) };
+        if rc != 0 || list_ptr.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let count = (*list_ptr).dwNumberOfItems as usize;
+            let base = (*list_ptr).ProfileInfo.as_ptr();
+            for i in 0..count {
+                let p = &*base.add(i);
+                let name = ffi::from_wide_slice(&p.strProfileName);
+                if !name.is_empty() && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            WlanFreeMemory(list_ptr as *mut c_void);
+        }
+        out
+    }
+
+    pub fn list_visible_ssids(&self) -> Vec<(String, u32)> {
+        let h = *self.handle.lock().unwrap();
+        if h.is_null() {
+            return Vec::new();
+        }
+        let Some((guid, _)) = self.primary_interface(h) else {
+            return Vec::new();
+        };
+        let mut list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = ptr::null_mut();
+        let rc = unsafe {
+            WlanGetAvailableNetworkList(h, &guid, 0, ptr::null_mut(), &mut list_ptr)
+        };
+        if rc != 0 || list_ptr.is_null() {
+            return Vec::new();
+        }
+        let mut pairs: Vec<(String, u32)> = Vec::new();
+        unsafe {
+            let count = (*list_ptr).dwNumberOfItems as usize;
+            let base = (*list_ptr).Network.as_ptr();
+            for i in 0..count {
+                let net = &*base.add(i);
+                let len = (net.dot11Ssid.uSSIDLength as usize).min(32);
+                if len == 0 {
+                    continue;
+                }
+                let ssid = String::from_utf8_lossy(&net.dot11Ssid.ucSSID[..len]).into_owned();
+                if let Some(existing) = pairs.iter_mut().find(|(n, _)| n == &ssid) {
+                    if net.wlanSignalQuality > existing.1 {
+                        existing.1 = net.wlanSignalQuality;
+                    }
+                } else {
+                    pairs.push((ssid, net.wlanSignalQuality));
+                }
+            }
+            WlanFreeMemory(list_ptr as *mut c_void);
+        }
+        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs
+    }
+
+    pub fn connect_profile(&self, guid: &GUID, profile_name: &str) -> Result<(), String> {
+        let h = *self.handle.lock().unwrap();
+        if h.is_null() {
+            return Err("WLAN 服务句柄不可用".into());
+        }
+        let prof_w = ffi::to_wide(profile_name);
+        let params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: WLAN_CONNECTION_MODE_PROFILE,
+            strProfile: prof_w.as_ptr(),
+            pDot11Ssid: ptr::null(),
+            pDesiredBssidList: ptr::null(),
+            dot11BssType: DOT11_BSS_TYPE_INFRASTRUCTURE,
+            dwFlags: 0,
+        };
+        let rc = unsafe { WlanConnect(h, guid, &params, ptr::null_mut()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("WlanConnect 失败 (code={})", rc))
+        }
+    }
+
+    pub fn pick_candidates(&self, primary: &str, backups: &[String]) -> Vec<String> {
+        let mut raw = Vec::new();
+        if !primary.trim().is_empty() {
+            raw.push(primary.trim().to_string());
+        }
+        for b in backups {
+            let s = b.trim();
+            if !s.is_empty() && !raw.iter().any(|x| x == s) {
+                raw.push(s.to_string());
+            }
+        }
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let saved = self.list_saved_profiles();
+        let saved_only: Vec<String> = raw
+            .into_iter()
+            .filter(|s| saved.is_empty() || saved.iter().any(|p| p == s))
+            .collect();
+        if saved_only.is_empty() {
+            return Vec::new();
+        }
+        let visible = self.list_visible_ssids();
+        if visible.is_empty() {
+            return saved_only;
+        }
+        let mut vis_first = Vec::new();
+        let mut rest = Vec::new();
+        for s in saved_only {
+            if let Some((_, sig)) = visible.iter().find(|(n, _)| n == &s) {
+                vis_first.push((s, *sig));
+            } else {
+                rest.push(s);
+            }
+        }
+        // Prefer strongest visible signal among campus candidates, keep configured priority tie-break
+        vis_first.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut out: Vec<String> = vis_first.into_iter().map(|(s, _)| s).collect();
+        out.extend(rest);
+        out
+    }
+}
+
+unsafe impl Send for WlanEngine {}
+unsafe impl Sync for WlanEngine {}
+
+impl Drop for WlanEngine {
+    fn drop(&mut self) {
+        let h = *self.handle.lock().unwrap();
+        if !h.is_null() {
+            let mut prev: u32 = 0;
+            unsafe {
+                WlanRegisterNotification(
+                    h,
+                    WLAN_NOTIFICATION_SOURCE_NONE,
+                    1,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut prev,
+                );
+                WlanCloseHandle(h, ptr::null_mut());
+            }
+        }
+        let raw = *self.notify_ctx.lock().unwrap();
+        if raw != 0 {
+            unsafe { drop(Box::from_raw(raw as *mut NotifyFn)) };
+        }
+    }
+}
