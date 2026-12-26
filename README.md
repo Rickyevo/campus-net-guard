@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="Campus Net Guard — 通用深澜 Srun4k 校园网自动重连工具" width="100%" />
+<img src="assets/banner.png" alt="Campus Net Guard" width="100%" />
 
 <br />
 
@@ -74,7 +74,7 @@
 
 ## 资源占用
 
-<sub>测试环境：Windows 11 x64（原生 Rust + Win32 编译实测）</sub>
+<sub>测试环境：Windows 11 x64</sub>
 
 | 指标 | 实测表现 |
 | :--- | :---: |
@@ -140,7 +140,7 @@ cargo build --release --manifest-path native/Cargo.toml
 
 ```text
 campus-net-guard/
-├── native/                 # 原生 Rust + Win32 + GDI+ 主工程（零第三方 crate）
+├── native/                 # 主工程源码（零第三方 crate）
 │   ├── src/                # 内核监控、Srun4k 协议、GDI+ 板书风界面、托盘与 DPAPI
 │   ├── app.manifest        # DPI 感知与清单配置
 │   ├── app.rc              # 图标与版本信息资源
