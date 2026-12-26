@@ -32,7 +32,7 @@ pub const EVENT_CATEGORIES: &[(&str, &[&str])] = &[
             "session_logon",
         ],
     ),
-    ("重连成功", &["auth_success", "online", "wifi_connect"]),
+    ("重连成功", &["auth_success", "online", "wifi_connect", "wifi_radio_on"]),
     (
         "断网与失败",
         &["disconnect", "wifi_bounce", "wifi_fail", "auth_fail", "auth_pause", "error"],
@@ -61,6 +61,7 @@ pub fn event_label(ev: &str) -> &'static str {
         "disconnect" => "检测到断网",
         "online" => "恢复联网",
         "wifi_connect" => "Wi-Fi连接",
+        "wifi_radio_on" => "开启Wi-Fi",
         "wifi_bounce" => "Wi-Fi刷新",
         "wifi_fail" => "Wi-Fi失败",
         "wifi_skip" => "Wi-Fi跳过",

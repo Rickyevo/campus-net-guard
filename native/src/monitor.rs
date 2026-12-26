@@ -653,7 +653,42 @@ impl Monitor {
             s.last_error = probe_detail.clone();
         });
 
-        // Step 1: Wi-Fi connect if needed (always prefer primary_wifi for authentication, never stay on bounce Wi-Fi)
+        // Step 1: Turn Wi-Fi software radio back ON automatically if it was turned OFF
+        let mut radio_turned_on = false;
+        if cfg.wifi_enabled && wifi.has_adapter && (wifi.sw_radio_off || wifi.hw_radio_off) {
+            match self.ensure_wifi_radio_on(&wifi.interface_guid) {
+                Ok(turned_on) => {
+                    if turned_on {
+                        radio_turned_on = true;
+                        wifi = self.wlan.query_status();
+                        local_ip = get_local_ip_toward(&host);
+                        // If no primary Wi-Fi is specified, give Windows AutoConfig a moment to connect
+                        if primary_trimmed.is_empty() && !wifi.connected {
+                            let deadline = Instant::now() + Duration::from_millis(3500);
+                            while Instant::now() < deadline && !self.stop.load(Ordering::Acquire) {
+                                let _ = self.wake.wait_ms(300);
+                                wifi = self.wlan.query_status();
+                                if wifi.connected {
+                                    break;
+                                }
+                            }
+                            local_ip = get_local_ip_toward(&host);
+                        }
+                    }
+                }
+                Err(msg) => {
+                    self.storage.record_event("wifi_fail", "开关异常", "", "", None, &msg);
+                    self.update_snap(|s| {
+                        s.state = "offline";
+                        s.status_text = msg.clone();
+                        s.last_error = msg;
+                    });
+                    return Some(15_000);
+                }
+            }
+        }
+
+        // Step 2: Wi-Fi connect if needed (always prefer primary_wifi for authentication, never stay on bounce Wi-Fi)
         let need_wifi = cfg.wifi_enabled
             && wifi.has_adapter
             && !primary_trimmed.is_empty()
@@ -681,8 +716,8 @@ impl Monitor {
             self.storage.record_event("wifi_skip", "已跳过", &wifi.ssid, &local_ip, None, "当前 Wi-Fi 在忽略列表中");
         }
 
-        // Strict re-verify after Wi-Fi association (in case MAC auth already granted real internet)
-        if need_wifi && !force {
+        // Strict re-verify after radio recovery / Wi-Fi association (in case MAC auth already granted real internet)
+        if (need_wifi || radio_turned_on) && !force {
             let rep = self.srun.verify_real_connectivity(&cfg.portal_url, true, 1400);
             if rep.ok {
                 *last_online = Some(true);
@@ -914,6 +949,66 @@ impl Monitor {
         Some(wait * 1000)
     }
 
+    fn ensure_wifi_radio_on(&self, guid: &crate::ffi::GUID) -> Result<bool, String> {
+        let rs = self.wlan.query_radio_state(guid);
+        if !rs.query_ok {
+            return Ok(false);
+        }
+        if !rs.any_sw_off {
+            if rs.any_hw_off {
+                return Err("无线网卡硬件开关已关闭，请开启物理/Fn Wi-Fi 开关".into());
+            }
+            return Ok(false);
+        }
+        self.storage.record_event(
+            "wifi_radio_on",
+            "开启中",
+            "",
+            "",
+            None,
+            "检测到 Wi-Fi 已关闭，正在自动重新打开...",
+        );
+        self.update_snap(|s| {
+            s.state = "connecting";
+            s.status_text = "检测到 Wi-Fi 已关闭，正在自动开启...".into();
+        });
+        let t0 = Instant::now();
+        let turned_on = self.wlan.enable_software_radio(guid)?;
+        if !turned_on {
+            return Ok(false);
+        }
+        // Wait up to 4.5s for driver/service to report radio back ON
+        let deadline = Instant::now() + Duration::from_millis(4500);
+        let mut ready = false;
+        let mut hw_still_off = false;
+        while Instant::now() < deadline && !self.stop.load(Ordering::Acquire) {
+            let cur = self.wlan.query_radio_state(guid);
+            if cur.query_ok && !cur.any_sw_off {
+                hw_still_off = cur.any_hw_off;
+                ready = true;
+                break;
+            }
+            let _ = self.wake.wait_ms(250);
+        }
+        let ms = t0.elapsed().as_millis() as u64;
+        if !ready {
+            return Err("Wi-Fi 开关未能恢复（可能开启了飞行模式或被系统阻止）".into());
+        }
+        if hw_still_off {
+            return Err("Wi-Fi 软件开关已打开，但无线网卡硬件开关仍关闭".into());
+        }
+        let _ = self.wake.wait_ms(450); // brief settle before connect scan
+        self.storage.record_event(
+            "wifi_radio_on",
+            "已开启",
+            "",
+            "",
+            Some(ms),
+            "Wi-Fi 开关已自动恢复",
+        );
+        Ok(true)
+    }
+
     fn connect_and_wait_ssid(
         &self,
         guid: &crate::ffi::GUID,
@@ -922,9 +1017,21 @@ impl Monitor {
         timeout_ms: u64,
         wait_for_ip_ms: u64,
     ) -> (bool, String, u32) {
-        if let Err(e) = self.wlan.connect_profile(guid, target_ssid) {
-            self.storage.record_event("wifi_fail", "失败", target_ssid, "", None, &e);
-            return (false, String::new(), 0);
+        let cur = self.wlan.query_status();
+        if !(cur.connected && cur.ssid == target_ssid) {
+            if let Err(e) = self.wlan.connect_profile(guid, target_ssid) {
+                // Retry once shortly if adapter just woke up from radio-off (code 21/5023)
+                if e.contains("code=21)") || e.contains("code=5023)") {
+                    let _ = self.wake.wait_ms(600);
+                    if let Err(e2) = self.wlan.connect_profile(guid, target_ssid) {
+                        self.storage.record_event("wifi_fail", "失败", target_ssid, "", None, &e2);
+                        return (false, String::new(), 0);
+                    }
+                } else {
+                    self.storage.record_event("wifi_fail", "失败", target_ssid, "", None, &e);
+                    return (false, String::new(), 0);
+                }
+            }
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut connected_at: Option<Instant> = None;
@@ -947,12 +1054,18 @@ impl Monitor {
     }
 
     fn ensure_primary_wifi(&self, cfg: &Config, primary_ssid: &str, portal_host: &str) -> (bool, String) {
+        let st_init = self.wlan.query_status();
+        if st_init.has_adapter && (st_init.sw_radio_off || st_init.hw_radio_off) {
+            if let Err(msg) = self.ensure_wifi_radio_on(&st_init.interface_guid) {
+                self.storage.record_event("wifi_fail", "开关异常", primary_ssid, "", None, &msg);
+                return (false, String::new());
+            }
+        }
         let saved = self.wlan.list_saved_profiles();
         if !saved.is_empty() && !saved.iter().any(|p| p == primary_ssid) {
             // Fall back to configured candidates only if primary profile doesn't exist
             return self.ensure_campus_wifi(cfg, portal_host);
         }
-        let st_init = self.wlan.query_status();
         self.update_snap(|s| {
             s.state = "connecting";
             s.status_text = format!("正在连接 Wi-Fi: {}...", primary_ssid);

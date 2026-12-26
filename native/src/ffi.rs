@@ -244,11 +244,16 @@ pub const WINHTTP_QUERY_LOCATION: DWORD = 33;
 pub const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x20000000;
 
 // WLAN
+pub const WLAN_INTF_OPCODE_RADIO_STATE: u32 = 4;
 pub const WLAN_INTF_OPCODE_CURRENT_CONNECTION: u32 = 7;
 pub const WLAN_INTERFACE_STATE_CONNECTED: u32 = 1;
 pub const WLAN_CONNECTION_MODE_PROFILE: u32 = 0;
 pub const DOT11_BSS_TYPE_INFRASTRUCTURE: u32 = 1;
+pub const DOT11_RADIO_STATE_ON: u32 = 1;
+pub const DOT11_RADIO_STATE_OFF: u32 = 2;
+pub const WLAN_MAX_PHY_INDEX: usize = 64;
 pub const WLAN_NOTIFICATION_SOURCE_ACM: u32 = 0x00000008;
+pub const WLAN_NOTIFICATION_SOURCE_MSM: u32 = 0x00000010;
 pub const WLAN_NOTIFICATION_SOURCE_NONE: u32 = 0;
 pub const WLAN_ACM_SCAN_COMPLETE: u32 = 7;
 pub const WLAN_ACM_CONNECTION_START: u32 = 9;
@@ -257,6 +262,7 @@ pub const WLAN_ACM_DISCONNECTED: u32 = 21;
 pub const WLAN_ACM_INTERFACE_ARRIVAL: u32 = 13;
 pub const WLAN_ACM_INTERFACE_REMOVAL: u32 = 14;
 pub const WLAN_ACM_NETWORK_AVAILABLE: u32 = 19;
+pub const WLAN_MSM_RADIO_STATE_CHANGE: u32 = 7;
 
 // OpenFileName
 pub const OFN_OVERWRITEPROMPT: DWORD = 0x00000002;
@@ -607,6 +613,20 @@ pub struct WLAN_CONNECTION_PARAMETERS {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WLAN_PHY_RADIO_STATE {
+    pub dwPhyIndex: DWORD,
+    pub dot11SoftwareRadioState: u32,
+    pub dot11HardwareRadioState: u32,
+}
+
+#[repr(C)]
+pub struct WLAN_RADIO_STATE {
+    pub dwNumberOfPhys: DWORD,
+    pub PhyRadioState: [WLAN_PHY_RADIO_STATE; WLAN_MAX_PHY_INDEX],
+}
+
+#[repr(C)]
 pub struct WLAN_NOTIFICATION_DATA {
     pub NotificationSource: DWORD,
     pub NotificationCode: DWORD,
@@ -837,6 +857,10 @@ extern "system" {
     pub fn WlanQueryInterface(
         hClientHandle: HANDLE, pInterfaceGuid: *const GUID, OpCode: u32, pReserved: *mut c_void,
         pdwDataSize: *mut DWORD, ppData: *mut *mut c_void, pWlanOpcodeValueType: *mut u32,
+    ) -> DWORD;
+    pub fn WlanSetInterface(
+        hClientHandle: HANDLE, pInterfaceGuid: *const GUID, OpCode: u32,
+        dwDataSize: DWORD, pData: *const c_void, pReserved: *mut c_void,
     ) -> DWORD;
     pub fn WlanGetProfileList(hClientHandle: HANDLE, pInterfaceGuid: *const GUID, pReserved: *mut c_void, ppProfileList: *mut *mut WLAN_PROFILE_INFO_LIST) -> DWORD;
     pub fn WlanGetAvailableNetworkList(

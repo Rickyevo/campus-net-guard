@@ -3,22 +3,35 @@
 use crate::ffi::{
     self, WlanCloseHandle, WlanConnect, WlanEnumInterfaces, WlanFreeMemory,
     WlanGetAvailableNetworkList, WlanGetProfileList, WlanOpenHandle, WlanQueryInterface,
-    WlanRegisterNotification, DOT11_BSS_TYPE_INFRASTRUCTURE, GUID, HANDLE,
-    WLAN_ACM_CONNECTION_COMPLETE, WLAN_ACM_DISCONNECTED, WLAN_ACM_INTERFACE_ARRIVAL,
-    WLAN_ACM_INTERFACE_REMOVAL, WLAN_ACM_NETWORK_AVAILABLE, WLAN_AVAILABLE_NETWORK_LIST,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE_PROFILE, WLAN_CONNECTION_PARAMETERS,
-    WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE_CONNECTED, WLAN_INTF_OPCODE_CURRENT_CONNECTION,
-    WLAN_NOTIFICATION_DATA, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
-    WLAN_PROFILE_INFO_LIST,
+    WlanRegisterNotification, WlanSetInterface, DOT11_BSS_TYPE_INFRASTRUCTURE,
+    DOT11_RADIO_STATE_OFF, DOT11_RADIO_STATE_ON, GUID, HANDLE, WLAN_ACM_CONNECTION_COMPLETE,
+    WLAN_ACM_DISCONNECTED, WLAN_ACM_INTERFACE_ARRIVAL, WLAN_ACM_INTERFACE_REMOVAL,
+    WLAN_ACM_NETWORK_AVAILABLE, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES,
+    WLAN_CONNECTION_MODE_PROFILE, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
+    WLAN_INTERFACE_STATE_CONNECTED, WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+    WLAN_INTF_OPCODE_RADIO_STATE, WLAN_MAX_PHY_INDEX, WLAN_MSM_RADIO_STATE_CHANGE,
+    WLAN_NOTIFICATION_DATA, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_MSM,
+    WLAN_NOTIFICATION_SOURCE_NONE, WLAN_PHY_RADIO_STATE, WLAN_PROFILE_INFO_LIST,
+    WLAN_RADIO_STATE,
 };
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Default)]
+pub struct RadioStatus {
+    pub query_ok: bool,
+    pub any_sw_off: bool,
+    pub any_hw_off: bool,
+    pub off_phy_indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct WifiStatus {
     pub has_adapter: bool,
     pub connected: bool,
+    pub sw_radio_off: bool,
+    pub hw_radio_off: bool,
     pub interface_guid: GUID,
     pub ssid: String,
     #[allow(dead_code)]
@@ -38,19 +51,21 @@ unsafe extern "system" fn wlan_cb(data: *mut WLAN_NOTIFICATION_DATA, ctx: *mut c
         return;
     }
     let d = &*data;
-    if d.NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM {
-        return;
-    }
-    match d.NotificationCode {
-        WLAN_ACM_CONNECTION_COMPLETE
-        | WLAN_ACM_DISCONNECTED
-        | WLAN_ACM_INTERFACE_ARRIVAL
-        | WLAN_ACM_INTERFACE_REMOVAL
-        | WLAN_ACM_NETWORK_AVAILABLE => {
-            let cb = &*(ctx as *const NotifyFn);
-            cb(d.NotificationCode);
-        }
-        _ => {}
+    let should_fire = match d.NotificationSource {
+        WLAN_NOTIFICATION_SOURCE_ACM => matches!(
+            d.NotificationCode,
+            WLAN_ACM_CONNECTION_COMPLETE
+                | WLAN_ACM_DISCONNECTED
+                | WLAN_ACM_INTERFACE_ARRIVAL
+                | WLAN_ACM_INTERFACE_REMOVAL
+                | WLAN_ACM_NETWORK_AVAILABLE
+        ),
+        WLAN_NOTIFICATION_SOURCE_MSM => d.NotificationCode == WLAN_MSM_RADIO_STATE_CHANGE,
+        _ => false,
+    };
+    if should_fire {
+        let cb = &*(ctx as *const NotifyFn);
+        cb(d.NotificationCode);
     }
 }
 
@@ -82,7 +97,7 @@ impl WlanEngine {
         let rc = unsafe {
             WlanRegisterNotification(
                 h,
-                WLAN_NOTIFICATION_SOURCE_ACM,
+                WLAN_NOTIFICATION_SOURCE_ACM | WLAN_NOTIFICATION_SOURCE_MSM,
                 1,
                 Some(wlan_cb),
                 raw,
@@ -117,6 +132,101 @@ impl WlanEngine {
         res
     }
 
+    pub fn query_radio_state(&self, guid: &GUID) -> RadioStatus {
+        let h = *self.handle.lock().unwrap();
+        if h.is_null() {
+            return RadioStatus::default();
+        }
+        let mut data_size: u32 = 0;
+        let mut data_ptr: *mut c_void = ptr::null_mut();
+        let mut op_type: u32 = 0;
+        let rc = unsafe {
+            WlanQueryInterface(
+                h,
+                guid,
+                WLAN_INTF_OPCODE_RADIO_STATE,
+                ptr::null_mut(),
+                &mut data_size,
+                &mut data_ptr,
+                &mut op_type,
+            )
+        };
+        if rc != 0 || data_ptr.is_null() {
+            return RadioStatus::default();
+        }
+        let status = unsafe {
+            let rs = &*(data_ptr as *const WLAN_RADIO_STATE);
+            let n = (rs.dwNumberOfPhys as usize).min(WLAN_MAX_PHY_INDEX);
+            let mut out = RadioStatus {
+                query_ok: true,
+                any_sw_off: false,
+                any_hw_off: false,
+                off_phy_indices: Vec::new(),
+            };
+            for i in 0..n {
+                let phy = rs.PhyRadioState[i];
+                if phy.dot11HardwareRadioState == DOT11_RADIO_STATE_OFF {
+                    out.any_hw_off = true;
+                }
+                if phy.dot11SoftwareRadioState == DOT11_RADIO_STATE_OFF {
+                    out.any_sw_off = true;
+                    out.off_phy_indices.push(phy.dwPhyIndex);
+                }
+            }
+            out
+        };
+        unsafe { WlanFreeMemory(data_ptr) };
+        status
+    }
+
+    /// Turn software radio back ON for every PHY whose software switch is OFF.
+    /// Returns Ok(true) if at least one PHY was turned ON, Ok(false) if already ON.
+    pub fn enable_software_radio(&self, guid: &GUID) -> Result<bool, String> {
+        let h = *self.handle.lock().unwrap();
+        if h.is_null() {
+            return Err("WLAN 服务句柄不可用".into());
+        }
+        let rs = self.query_radio_state(guid);
+        if !rs.query_ok {
+            return Err("查询 Wi-Fi 无线电状态失败".into());
+        }
+        if rs.off_phy_indices.is_empty() {
+            if rs.any_hw_off {
+                return Err("无线网卡硬件开关已关闭，请先开启物理/Fn Wi-Fi 开关".into());
+            }
+            return Ok(false);
+        }
+        let mut enabled_any = false;
+        let mut last_err = 0u32;
+        for phy_idx in rs.off_phy_indices {
+            let desired = WLAN_PHY_RADIO_STATE {
+                dwPhyIndex: phy_idx,
+                dot11SoftwareRadioState: DOT11_RADIO_STATE_ON,
+                dot11HardwareRadioState: 0, // ignored on set per Windows API spec
+            };
+            let rc = unsafe {
+                WlanSetInterface(
+                    h,
+                    guid,
+                    WLAN_INTF_OPCODE_RADIO_STATE,
+                    std::mem::size_of::<WLAN_PHY_RADIO_STATE>() as u32,
+                    &desired as *const _ as *const c_void,
+                    ptr::null_mut(),
+                )
+            };
+            if rc == 0 {
+                enabled_any = true;
+            } else {
+                last_err = rc;
+            }
+        }
+        if enabled_any {
+            Ok(true)
+        } else {
+            Err(format!("开启 Wi-Fi 开关失败 (code={})，请检查飞行模式或系统权限", last_err))
+        }
+    }
+
     pub fn query_status(&self) -> WifiStatus {
         let h = *self.handle.lock().unwrap();
         if h.is_null() {
@@ -126,9 +236,12 @@ impl WlanEngine {
             return WifiStatus::default();
         };
         if state != WLAN_INTERFACE_STATE_CONNECTED {
+            let rs = self.query_radio_state(&guid);
             return WifiStatus {
                 has_adapter: true,
                 connected: false,
+                sw_radio_off: rs.any_sw_off,
+                hw_radio_off: rs.any_hw_off,
                 interface_guid: guid,
                 ..Default::default()
             };
@@ -148,9 +261,12 @@ impl WlanEngine {
             )
         };
         if rc != 0 || data_ptr.is_null() {
+            let rs = self.query_radio_state(&guid);
             return WifiStatus {
                 has_adapter: true,
                 connected: false,
+                sw_radio_off: rs.any_sw_off,
+                hw_radio_off: rs.any_hw_off,
                 interface_guid: guid,
                 ..Default::default()
             };
@@ -166,6 +282,8 @@ impl WlanEngine {
             WifiStatus {
                 has_adapter: true,
                 connected: conn.isState == WLAN_INTERFACE_STATE_CONNECTED,
+                sw_radio_off: false,
+                hw_radio_off: false,
                 interface_guid: guid,
                 ssid,
                 profile,

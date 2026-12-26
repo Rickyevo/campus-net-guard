@@ -66,6 +66,7 @@ fn run_self_test() -> i32 {
     let t0 = std::time::Instant::now();
     let ws = wlan.query_status();
     let wlan_us = t0.elapsed().as_micros();
+    let rs = wlan.query_radio_state(&ws.interface_guid);
     let profs = wlan.list_saved_profiles();
     lines.push(format!(
         "WLAN_CONNECTED={} SSID={} SIGNAL={} PROFILES={} QUERY_US={}",
@@ -74,6 +75,10 @@ fn run_self_test() -> i32 {
         ws.signal,
         profs.len(),
         wlan_us
+    ));
+    lines.push(format!(
+        "RADIO_QUERY_OK={} SW_OFF={} HW_OFF={}",
+        rs.query_ok, rs.any_sw_off, rs.any_hw_off
     ));
 
     // WinHTTP probe + optional read-only portal query (pass --portal-url http://... to run live portal checks)
