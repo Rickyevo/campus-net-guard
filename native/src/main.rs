@@ -108,6 +108,18 @@ fn run_self_test() -> i32 {
         let (acid, ip) = client.discover_ac_id(portal_url, "1", false);
         let disc_ms = t3.elapsed().as_millis();
         lines.push(format!("AC_ID={} HAS_IP={} DISC_MS={}", acid, !ip.is_empty(), disc_ms));
+
+        let t4 = std::time::Instant::now();
+        let isp = client.discover_isp_domains(portal_url, &acid);
+        let isp_ms = t4.elapsed().as_millis();
+        let labels: Vec<String> = isp.options.iter().map(|(l, v)| format!("{}={}", l, v)).collect();
+        lines.push(format!(
+            "ISP_ACTIVE={} ISP_COUNT={} ISP_MS={} ISP_OPTS={}",
+            isp.active_domain,
+            isp.options.len(),
+            isp_ms,
+            labels.join(" | ")
+        ));
     } else {
         let client = srun::SrunClient::new();
         let (ok, detail) = client.check_internet(2000);

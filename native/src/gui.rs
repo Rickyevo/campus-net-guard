@@ -29,15 +29,18 @@ use crate::ffi::{
     WS_VISIBLE, WS_VSCROLL,
 };
 use crate::gdip::{argb, hex_rgb, Canvas, GdipSession};
+use crate::srun::{normalize_domain_suffix, IspDiscovery};
 use crate::storage::{format_bytes, HistoryRecord};
 use crate::tray::{self, AppContext, WM_APP_QUIT};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::Once;
+use std::sync::{Mutex, Once, OnceLock};
 
 static CLS_INIT: Once = Once::new();
 static DLG_CLS_INIT: Once = Once::new();
+static PENDING_ISP: OnceLock<Mutex<Option<(bool, IspDiscovery)>>> = OnceLock::new();
+const WM_APP_ISP_DETECTED: UINT = 0x8000 + 20;
 
 // Palette ("轻手绘板书风")
 const C_PAPER: u32 = hex_rgb(0xFDFBF5);
@@ -78,6 +81,7 @@ const IDC_BTN_TOGGLE_PW: usize = 2102;
 const IDC_BTN_SCAN_WIFI: usize = 2103;
 const IDC_BTN_ADD_IGNORE: usize = 2104;
 const IDC_BTN_SAVE: usize = 2105;
+const IDC_BTN_DETECT_ISP: usize = 2106;
 
 const IDC_BTN_REFRESH: usize = 2202;
 const IDC_BTN_EXPORT: usize = 2203;
@@ -154,6 +158,7 @@ struct GuiState {
     // Settings native text/combo controls
     ed_portal: HWND,
     cb_isp: HWND,
+    isp_items: Vec<(String, String)>,
     ed_user: HWND,
     ed_custom_dom: HWND,
     ed_pw: HWND,
@@ -311,7 +316,7 @@ unsafe fn get_text(hw: HWND) -> String {
 
 fn event_pastel(ev: &str) -> (u32, u32) {
     match ev {
-        "auth_success" | "online" | "wifi_connect" => (C_GREEN, GDI_GREEN_TXT),
+        "auth_success" | "online" | "wifi_connect" | "wifi_radio_on" => (C_GREEN, GDI_GREEN_TXT),
         "system_wake" | "system_suspend" | "app_start" | "app_stop" | "system_shutdown"
         | "session_unlock" | "session_logon" => (C_BLUE, GDI_BLUE_TXT),
         "disconnect" | "wifi_fail" | "auth_fail" | "auth_pause" | "error" => (C_PINK, GDI_PINK_TXT),
@@ -1035,7 +1040,7 @@ unsafe fn paint_tab_settings(
     // Draw smooth rounded charcoal frames around every native borderless edit/combobox!
     let custom_enabled = {
         let idx = SendMessageW(gs.cb_isp, CB_GETCURSEL, 0, 0) as usize;
-        ISP_OPTIONS.get(idx).map(|x| x.1 == "__custom__").unwrap_or(false)
+        gs.isp_items.get(idx).map(|x| x.1 == "__custom__").unwrap_or(false)
     };
     for (idx, fr) in gs.input_frames.iter().enumerate() {
         let fill = if idx == 3 && !custom_enabled { C_DISABLED } else { C_INPUT };
@@ -1074,10 +1079,12 @@ unsafe fn paint_tab_settings(
     // Save feedback message beside save button
     if !gs.settings.save_msg.is_empty() {
         let sby = c3y + c3h + s(dpi, 16);
+        let msg_w = (gs.settings.save_msg.chars().count() as i32 * s(dpi, 12))
+            .clamp(s(dpi, 120), pw - s(dpi, 190));
         cv.draw_marker_swipe(
             (mx + s(dpi, 164)) as f32,
             (sby + s(dpi, 8)) as f32,
-            s(dpi, 140) as f32,
+            msg_w as f32,
             s(dpi, 16) as f32,
             C_GREEN,
             777,
@@ -1311,25 +1318,75 @@ unsafe fn populate_wifi_dropdown(gs: &GuiState, c: &AppContext) {
     set_text(gs.cb_primary_wifi, &cur);
 }
 
+unsafe fn rebuild_isp_dropdown(gs: &mut GuiState, detected: &[(String, String)], select_val: Option<&str>) {
+    let mut items: Vec<(String, String)> = detected.to_vec();
+    for (lbl, val) in ISP_OPTIONS {
+        if !items.iter().any(|(_, existing)| existing == *val) {
+            items.push((lbl.to_string(), val.to_string()));
+        }
+    }
+    SendMessageW(gs.cb_isp, CB_RESETCONTENT, 0, 0);
+    for (lbl, _) in &items {
+        let w = ffi::to_wide(lbl);
+        SendMessageW(gs.cb_isp, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+    }
+    gs.isp_items = items;
+
+    let want = select_val.unwrap_or("").trim();
+    let norm_want = if want.is_empty() || want == "__custom__" {
+        want.to_string()
+    } else {
+        normalize_domain_suffix(want)
+    };
+    let custom_idx = gs.isp_items.iter().position(|(_, v)| v == "__custom__").unwrap_or(0);
+    let sel_idx = if let Some(idx) = gs.isp_items.iter().position(|(_, v)| *v == norm_want) {
+        idx
+    } else if !norm_want.is_empty() {
+        set_text(gs.ed_custom_dom, &norm_want);
+        custom_idx
+    } else {
+        0
+    };
+    SendMessageW(gs.cb_isp, CB_SETCURSEL, sel_idx, 0);
+    let is_custom = gs.isp_items.get(sel_idx).map(|(_, v)| v == "__custom__").unwrap_or(false);
+    EnableWindow(gs.ed_custom_dom, if is_custom { 1 } else { 0 });
+}
+
+fn spawn_isp_detect(hwnd: HWND, c: &AppContext, mut portal_url: String, acid: String, manual: bool) {
+    portal_url = portal_url.trim().trim_end_matches('/').to_string();
+    if portal_url.is_empty() {
+        return;
+    }
+    if !portal_url.starts_with("http://") && !portal_url.starts_with("https://") {
+        portal_url = format!("http://{}", portal_url);
+    }
+    let hwnd_val = hwnd as usize;
+    let srun = std::sync::Arc::clone(&c.monitor.srun);
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let disc = srun.discover_isp_domains(&portal_url, &acid);
+            let slot = PENDING_ISP.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap() = Some((manual, disc));
+            unsafe { PostMessageW(hwnd_val as HWND, WM_APP_ISP_DETECTED, 0, 0) };
+        })
+        .ok();
+}
+
 unsafe fn load_config_to_ui(gs: &mut GuiState, c: &AppContext) {
     let cfg = c.storage.get_config();
     set_text(gs.ed_portal, &cfg.portal_url);
     set_text(gs.ed_user, &cfg.username);
     set_text(gs.ed_pw, &c.storage.get_password());
     set_text(gs.ed_acid, &cfg.ac_id);
+    set_text(gs.ed_custom_dom, &cfg.custom_domain);
 
-    let (isp_idx, custom_dom_display) = if let Some(idx) = ISP_OPTIONS.iter().position(|(_, v)| *v == cfg.domain) {
-        (idx, cfg.custom_domain.clone())
-    } else if !cfg.domain.trim().is_empty() {
-        // Seamless compatibility if an existing config stored a direct suffix like "@unicom"
-        let idx = ISP_OPTIONS.iter().position(|(_, v)| *v == "__custom__").unwrap_or(0);
-        (idx, cfg.domain.clone())
+    let initial_sel = if cfg.domain == "__custom__" {
+        "__custom__"
     } else {
-        (0, cfg.custom_domain.clone())
+        cfg.domain.as_str()
     };
-    set_text(gs.ed_custom_dom, &custom_dom_display);
-    SendMessageW(gs.cb_isp, CB_SETCURSEL, isp_idx, 0);
-    EnableWindow(gs.ed_custom_dom, if ISP_OPTIONS[isp_idx].1 == "__custom__" { 1 } else { 0 });
+    rebuild_isp_dropdown(gs, &[], Some(initial_sel));
 
     populate_wifi_dropdown(gs, c);
     set_text(gs.cb_primary_wifi, &cfg.primary_wifi);
@@ -1366,7 +1423,7 @@ unsafe fn save_settings(gs: &mut GuiState, c: &AppContext) {
     let interval = get_text(gs.ed_interval).trim().parse::<u32>().unwrap_or(30).clamp(5, 600);
     let wifi_wait = get_text(gs.ed_wifi_wait).trim().parse::<u32>().unwrap_or(12).clamp(4, 60);
     let isp_idx = SendMessageW(gs.cb_isp, CB_GETCURSEL, 0, 0) as usize;
-    let dom = ISP_OPTIONS.get(isp_idx).map(|x| x.1).unwrap_or("").to_string();
+    let dom = gs.isp_items.get(isp_idx).map(|x| x.1.clone()).unwrap_or_default();
     let mut custom_dom = get_text(gs.ed_custom_dom).trim().to_string();
     if dom == "__custom__" && !custom_dom.is_empty() && !custom_dom.starts_with('@') {
         custom_dom.insert(0, '@');
@@ -1659,6 +1716,63 @@ unsafe extern "system" fn dlg_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lp
                     d.done = true;
                 }
             });
+            return 0;
+        }
+        WM_APP_ISP_DETECTED => {
+            let item = PENDING_ISP.get().and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
+            if let Some((manual, disc)) = item {
+                GUI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(gs) = b.as_mut() {
+                            let cur_idx = SendMessageW(gs.cb_isp, CB_GETCURSEL, 0, 0) as usize;
+                            let cur_val = gs.isp_items.get(cur_idx).map(|x| x.1.clone()).unwrap_or_default();
+                            let cur_custom = get_text(gs.ed_custom_dom).trim().to_string();
+                            let cur_effective = if cur_val == "__custom__" {
+                                cur_custom
+                            } else {
+                                cur_val.clone()
+                            };
+                            let desired: Option<String> = if !disc.active_domain.is_empty()
+                                && (manual || cur_effective.is_empty())
+                            {
+                                Some(disc.active_domain.clone())
+                            } else if cur_val == "__custom__" && !cur_effective.is_empty() {
+                                if disc.options.iter().any(|(_, v)| v == &normalize_domain_suffix(&cur_effective)) {
+                                    Some(normalize_domain_suffix(&cur_effective))
+                                } else {
+                                    Some("__custom__".into())
+                                }
+                            } else if !cur_val.is_empty() {
+                                Some(cur_val)
+                            } else {
+                                None
+                            };
+                            if !disc.options.is_empty() || !disc.active_domain.is_empty() {
+                                rebuild_isp_dropdown(gs, &disc.options, desired.as_deref());
+                            }
+                            if gs.settings.auto_acid && !disc.ac_id.is_empty()
+                                && (manual || get_text(gs.ed_acid).trim().is_empty())
+                            {
+                                set_text(gs.ed_acid, &disc.ac_id);
+                            }
+                            if manual {
+                                gs.settings.save_msg = if !disc.options.is_empty() && !disc.active_domain.is_empty() {
+                                    format!("已探测 {} 个运营商（在线：{}）", disc.options.len(), disc.active_domain)
+                                } else if !disc.options.is_empty() {
+                                    format!("已探测到 {} 个运营商，请选择", disc.options.len())
+                                } else if !disc.active_domain.is_empty() {
+                                    format!("已识别在线运营商：{}", disc.active_domain)
+                                } else {
+                                    "未探测到运营商，请检查认证网址".into()
+                                };
+                            } else if !disc.active_domain.is_empty() && cur_effective.is_empty() {
+                                gs.settings.save_msg = format!("已自动识别运营商：{}", disc.active_domain);
+                            }
+                        }
+                    }
+                });
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
             return 0;
         }
         WM_CLOSE => {
@@ -2001,16 +2115,26 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lp
                         return 0;
                     }
                     HitAction::Tab(idx) => {
-                        GUI_STATE.with(|cell| {
+                        let auto_detect_args = GUI_STATE.with(|cell| {
                             if let Ok(mut b) = cell.try_borrow_mut() {
                                 if let Some(gs) = b.as_mut() {
                                     gs.active_tab = idx;
                                     gs.settings.save_msg.clear();
                                     set_tab_visibility(gs);
                                     reload_rows(gs, c);
+                                    if idx == 1 && gs.isp_items.len() <= ISP_OPTIONS.len() {
+                                        let pu = get_text(gs.ed_portal);
+                                        if !pu.trim().is_empty() {
+                                            return Some((pu, get_text(gs.ed_acid)));
+                                        }
+                                    }
                                 }
                             }
+                            None
                         });
+                        if let Some((pu, ac)) = auto_detect_args {
+                            spawn_isp_detect(hwnd, c, pu, ac, false);
+                        }
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                     HitAction::Filter(idx) => {
@@ -2167,6 +2291,36 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lp
                     }
                     return 0;
                 }
+                IDC_BTN_DETECT_ISP => {
+                    let args = GUI_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().map(|gs| (get_text(gs.ed_portal), get_text(gs.ed_acid))))
+                    });
+                    if let Some((pu, ac)) = args {
+                        if pu.trim().is_empty() {
+                            show_sketch_dialog(
+                                hwnd,
+                                "未填写认证网址",
+                                "请先填写校园网认证网址（例如 http://...），再点击「自动探测」读取运营商选项。",
+                                DlgTone::Info,
+                                "知道了",
+                                None,
+                            );
+                        } else {
+                            GUI_STATE.with(|cell| {
+                                if let Ok(mut b) = cell.try_borrow_mut() {
+                                    if let Some(gs) = b.as_mut() {
+                                        gs.settings.save_msg = "正在探测门户运营商...".into();
+                                    }
+                                }
+                            });
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                            spawn_isp_detect(hwnd, c, pu, ac, true);
+                        }
+                    }
+                    return 0;
+                }
                 IDC_BTN_ADD_IGNORE => {
                     let st = c.monitor.wlan.query_status();
                     if !st.connected || st.ssid.is_empty() {
@@ -2213,7 +2367,7 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lp
                     }
                     IDC_CB_ISP if code == CBN_SELCHANGE => {
                         let idx = SendMessageW(gs.cb_isp, CB_GETCURSEL, 0, 0) as usize;
-                        let custom = ISP_OPTIONS.get(idx).map(|x| x.1 == "__custom__").unwrap_or(false);
+                        let custom = gs.isp_items.get(idx).map(|x| x.1 == "__custom__").unwrap_or(false);
                         EnableWindow(gs.ed_custom_dom, if custom { 1 } else { 0 });
                     }
                     IDC_BTN_TOGGLE_PW => {
@@ -2232,6 +2386,63 @@ unsafe extern "system" fn gui_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lp
                 c.monitor.notify_config_changed();
             }
             InvalidateRect(hwnd, ptr::null(), 0);
+            return 0;
+        }
+        WM_APP_ISP_DETECTED => {
+            let item = PENDING_ISP.get().and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
+            if let Some((manual, disc)) = item {
+                GUI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(gs) = b.as_mut() {
+                            let cur_idx = SendMessageW(gs.cb_isp, CB_GETCURSEL, 0, 0) as usize;
+                            let cur_val = gs.isp_items.get(cur_idx).map(|x| x.1.clone()).unwrap_or_default();
+                            let cur_custom = get_text(gs.ed_custom_dom).trim().to_string();
+                            let cur_effective = if cur_val == "__custom__" {
+                                cur_custom
+                            } else {
+                                cur_val.clone()
+                            };
+                            let desired: Option<String> = if !disc.active_domain.is_empty()
+                                && (manual || cur_effective.is_empty())
+                            {
+                                Some(disc.active_domain.clone())
+                            } else if cur_val == "__custom__" && !cur_effective.is_empty() {
+                                if disc.options.iter().any(|(_, v)| v == &normalize_domain_suffix(&cur_effective)) {
+                                    Some(normalize_domain_suffix(&cur_effective))
+                                } else {
+                                    Some("__custom__".into())
+                                }
+                            } else if !cur_val.is_empty() {
+                                Some(cur_val)
+                            } else {
+                                None
+                            };
+                            if !disc.options.is_empty() || !disc.active_domain.is_empty() {
+                                rebuild_isp_dropdown(gs, &disc.options, desired.as_deref());
+                            }
+                            if gs.settings.auto_acid && !disc.ac_id.is_empty()
+                                && (manual || get_text(gs.ed_acid).trim().is_empty())
+                            {
+                                set_text(gs.ed_acid, &disc.ac_id);
+                            }
+                            if manual {
+                                gs.settings.save_msg = if !disc.options.is_empty() && !disc.active_domain.is_empty() {
+                                    format!("已探测 {} 个运营商（在线：{}）", disc.options.len(), disc.active_domain)
+                                } else if !disc.options.is_empty() {
+                                    format!("已探测到 {} 个运营商，请选择", disc.options.len())
+                                } else if !disc.active_domain.is_empty() {
+                                    format!("已识别在线运营商：{}", disc.active_domain)
+                                } else {
+                                    "未探测到运营商，请检查认证网址".into()
+                                };
+                            } else if !disc.active_domain.is_empty() && cur_effective.is_empty() {
+                                gs.settings.save_msg = format!("已自动识别运营商：{}", disc.active_domain);
+                            }
+                        }
+                    }
+                });
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
             return 0;
         }
         WM_CLOSE => {
@@ -2402,12 +2613,10 @@ pub fn show_or_focus(c: &AppContext, tab_idx: usize) {
         let (ed_portal, f0) = mk_edit(0, mx + s(dpi, 96), c1y + s(dpi, 47), ed_w, ed_h, hwnd, font_norm, hinst, dpi);
         let cb_isp_x = col2 + s(dpi, 80);
         let cb_isp_y = c1y + s(dpi, 47);
-        let cb_isp = mk_ctrl("COMBOBOX", "", CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP, cb_isp_x + s(dpi, 6), cb_isp_y + s(dpi, 4), ed_w - s(dpi, 12), s(dpi, 160), hwnd, IDC_CB_ISP, font_norm, hinst);
-        for (name, _) in ISP_OPTIONS {
-            let nw = ffi::to_wide(name);
-            SendMessageW(cb_isp, CB_ADDSTRING, 0, nw.as_ptr() as LPARAM);
-        }
-        let f1 = InputBoxRect { x: cb_isp_x, y: cb_isp_y - s(dpi, 1), w: ed_w, h: ed_h + s(dpi, 3), seed: 501 };
+        let cb_isp_w = ed_w - s(dpi, 76);
+        let cb_isp = mk_ctrl("COMBOBOX", "", CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP, cb_isp_x + s(dpi, 6), cb_isp_y + s(dpi, 4), cb_isp_w - s(dpi, 12), s(dpi, 180), hwnd, IDC_CB_ISP, font_norm, hinst);
+        let f1 = InputBoxRect { x: cb_isp_x, y: cb_isp_y - s(dpi, 1), w: cb_isp_w, h: ed_h + s(dpi, 3), seed: 501 };
+        let btn_detect_isp = mk_ctrl("BUTTON", "自动探测", BS_OWNERDRAW | WS_TABSTOP, cb_isp_x + ed_w - s(dpi, 70), cb_isp_y, s(dpi, 70), ed_h, hwnd, IDC_BTN_DETECT_ISP, font_small, hinst);
 
         let (ed_user, f2) = mk_edit(0, mx + s(dpi, 96), c1y + s(dpi, 81), ed_w, ed_h, hwnd, font_norm, hinst, dpi);
         let (ed_custom_dom, f3) = mk_edit(0, col2 + s(dpi, 80), c1y + s(dpi, 81), ed_w, ed_h, hwnd, font_norm, hinst, dpi);
@@ -2439,7 +2648,7 @@ pub fn show_or_focus(c: &AppContext, tab_idx: usize) {
 
         input_frames.extend([f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10]);
         let inputs_tab1 = vec![ed_portal, cb_isp, ed_user, ed_custom_dom, ed_pw, ed_acid, cb_primary_wifi, ed_backup_wifi, ed_ignore_wifi, ed_interval, ed_wifi_wait];
-        let btns_tab1 = vec![btn_toggle_pw, btn_scan, btn_add_ign, btn_save];
+        let btns_tab1 = vec![btn_detect_isp, btn_toggle_pw, btn_scan, btn_add_ign, btn_save];
 
         // Tab 2 buttons (right-aligned above log card)
         let t2y = s(dpi, 88);
@@ -2477,6 +2686,7 @@ pub fn show_or_focus(c: &AppContext, tab_idx: usize) {
             hits: Vec::new(),
             ed_portal,
             cb_isp,
+            isp_items: ISP_OPTIONS.iter().map(|(l, v)| (l.to_string(), v.to_string())).collect(),
             ed_user,
             ed_custom_dom,
             ed_pw,
@@ -2506,6 +2716,7 @@ pub fn show_or_focus(c: &AppContext, tab_idx: usize) {
         load_config_to_ui(&mut gs, c);
         reload_rows(&mut gs, c);
         set_tab_visibility(&gs);
+        let init_cfg = c.storage.get_config();
 
         GUI_STATE.with(|cell| {
             *cell.borrow_mut() = Some(gs);
@@ -2513,6 +2724,9 @@ pub fn show_or_focus(c: &AppContext, tab_idx: usize) {
         InvalidateRect(hwnd, ptr::null(), 0);
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
+        if !init_cfg.portal_url.trim().is_empty() {
+            spawn_isp_detect(hwnd, c, init_cfg.portal_url, init_cfg.ac_id, false);
+        }
     }
 }
 

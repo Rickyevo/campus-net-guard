@@ -561,6 +561,21 @@ impl Monitor {
 
             if let Some(info) = verified_portal {
                 *last_portal_poll = Instant::now();
+                if info.online && !info.domain.trim().is_empty() && cfg.effective_domain().is_empty() {
+                    let detected = crate::srun::normalize_domain_suffix(&info.domain);
+                    let mut updated = cfg.clone();
+                    updated.domain = "__custom__".into();
+                    updated.custom_domain = detected.clone();
+                    self.storage.save_config(updated);
+                    self.storage.record_event(
+                        "settings_saved",
+                        "自动识别",
+                        &wifi.ssid,
+                        &info.online_ip,
+                        None,
+                        &format!("已从当前在线会话自动识别运营商后缀: {}", detected),
+                    );
+                }
                 self.update_snap(|s| {
                     s.portal_online = info.online;
                     if info.online {
@@ -577,6 +592,21 @@ impl Monitor {
             } else if last_portal_poll.elapsed() >= Duration::from_secs(90) {
                 *last_portal_poll = Instant::now();
                 let info = self.srun.get_user_info(&cfg.portal_url);
+                if info.online && !info.domain.trim().is_empty() && cfg.effective_domain().is_empty() {
+                    let detected = crate::srun::normalize_domain_suffix(&info.domain);
+                    let mut updated = cfg.clone();
+                    updated.domain = "__custom__".into();
+                    updated.custom_domain = detected.clone();
+                    self.storage.save_config(updated);
+                    self.storage.record_event(
+                        "settings_saved",
+                        "自动识别",
+                        &wifi.ssid,
+                        &info.online_ip,
+                        None,
+                        &format!("已从当前在线会话自动识别运营商后缀: {}", detected),
+                    );
+                }
                 self.update_snap(|s| {
                     s.portal_online = info.online;
                     if info.online {

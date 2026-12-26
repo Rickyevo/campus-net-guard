@@ -156,6 +156,145 @@ pub struct PortalUserInfo {
     pub billing_name: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct IspDiscovery {
+    pub ac_id: String,
+    pub active_domain: String,
+    pub options: Vec<(String, String)>, // (display_label, suffix_value)
+}
+
+pub fn normalize_domain_suffix(raw: &str) -> String {
+    let mut d = raw.trim().to_string();
+    if !d.is_empty() && !d.starts_with('@') {
+        d.insert(0, '@');
+    }
+    d
+}
+
+fn extract_attr_value(tag_attrs: &str, attr_name: &str) -> Option<String> {
+    let lower = tag_attrs.to_ascii_lowercase();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(attr_name) {
+        let idx = start + rel;
+        let before_ok = idx == 0
+            || matches!(
+                lower.as_bytes()[idx - 1],
+                b' ' | b'\t' | b'\r' | b'\n'
+            );
+        let after = idx + attr_name.len();
+        if before_ok && after < lower.len() {
+            let tail = &lower[after..];
+            let trimmed = tail.trim_start();
+            if trimmed.starts_with('=') {
+                let offset = after + (tail.len() - trimmed.len()) + 1;
+                let vtail = &tag_attrs[offset..];
+                let vtrim = vtail.trim_start();
+                if let Some(&q) = vtrim.as_bytes().first() {
+                    if q == b'"' || q == b'\'' {
+                        if let Some(end) = vtrim[1..].find(q as char) {
+                            return Some(vtrim[1..1 + end].replace("&amp;", "&").trim().to_string());
+                        }
+                    } else {
+                        let end = vtrim
+                            .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                            .unwrap_or(vtrim.len());
+                        return Some(vtrim[..end].replace("&amp;", "&").trim().to_string());
+                    }
+                }
+            }
+        }
+        start = after;
+    }
+    None
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_string()
+}
+
+fn parse_domain_select(html: &str) -> Vec<(String, String)> {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    let mut out: Vec<(String, String)> = Vec::new();
+    while let Some(rel) = lower[pos..].find("<select") {
+        let s_start = pos + rel;
+        let Some(gt_rel) = lower[s_start..].find('>') else { break };
+        let open_end = s_start + gt_rel;
+        let attrs = &html[s_start + 7..open_end];
+        let is_domain_sel = extract_attr_value(attrs, "id")
+            .map(|v| v.eq_ignore_ascii_case("domain"))
+            .unwrap_or(false)
+            || extract_attr_value(attrs, "name")
+                .map(|v| v.eq_ignore_ascii_case("domain"))
+                .unwrap_or(false)
+            || extract_attr_value(attrs, "class")
+                .map(|v| v.split_ascii_whitespace().any(|c| c.eq_ignore_ascii_case("domain")))
+                .unwrap_or(false);
+        let Some(close_rel) = lower[open_end + 1..].find("</select>") else { break };
+        let inner = &html[open_end + 1..open_end + 1 + close_rel];
+        pos = open_end + 1 + close_rel + 9;
+        if !is_domain_sel {
+            continue;
+        }
+        let inner_lower = inner.to_ascii_lowercase();
+        let mut opos = 0usize;
+        while let Some(orel) = inner_lower[opos..].find("<option") {
+            let o_start = opos + orel;
+            let Some(ogt_rel) = inner_lower[o_start..].find('>') else { break };
+            let o_open_end = o_start + ogt_rel;
+            let o_attrs = &inner[o_start + 7..o_open_end];
+            let val = extract_attr_value(o_attrs, "value").unwrap_or_default();
+            let o_close = inner_lower[o_open_end + 1..]
+                .find("</option>")
+                .map(|r| o_open_end + 1 + r)
+                .unwrap_or(inner.len());
+            let label_raw = strip_html_tags(&inner[o_open_end + 1..o_close]);
+            opos = (o_close + 9).min(inner.len());
+
+            if val.is_empty()
+                && (label_raw.is_empty()
+                    || label_raw.contains("请选择")
+                    || label_raw.to_ascii_lowercase().contains("select"))
+            {
+                continue;
+            }
+            let norm_val = if val.is_empty() {
+                String::new()
+            } else {
+                normalize_domain_suffix(&val)
+            };
+            if out.iter().any(|(_, existing)| existing == &norm_val) {
+                continue;
+            }
+            let display = if label_raw.is_empty() {
+                norm_val.clone()
+            } else if norm_val.is_empty() || label_raw.contains(&norm_val) {
+                label_raw
+            } else {
+                format!("{} ({})", label_raw, norm_val)
+            };
+            out.push((display, norm_val));
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifyReport {
     pub ok: bool,
@@ -559,6 +698,92 @@ impl SrunClient {
         }
     }
 
+    fn fetch_portal_entry_html(&self, portal_url: &str, fallback: &str, try_pc_fallback: bool) -> (String, String) {
+        let mut ac_id = fallback.to_string();
+        let mut target_body = String::new();
+        let mut next_path = "/".to_string();
+        for _hop in 0..3 {
+            let Ok((status, loc, body)) = self.portal_get(portal_url, &next_path, 24576, 2000) else {
+                break;
+            };
+            if let Some(p2) = next_path.find("ac_id=") {
+                let digits: String = next_path[p2 + 6..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() {
+                    ac_id = digits;
+                }
+            }
+            if (300..400).contains(&status) && !loc.is_empty() {
+                let loc_clean = loc.replace("&amp;", "&");
+                let candidate = if let Some(rest) = loc_clean.strip_prefix("http://").or_else(|| loc_clean.strip_prefix("https://")) {
+                    rest.find('/').map(|i| rest[i..].to_string()).unwrap_or_else(|| "/".into())
+                } else if loc_clean.starts_with('/') {
+                    loc_clean
+                } else {
+                    format!("/{}", loc_clean.trim_start_matches("./"))
+                };
+                if candidate.len() < 240 && candidate != next_path {
+                    next_path = candidate;
+                    continue;
+                }
+            }
+            target_body = body;
+            let body_lower = target_body.to_ascii_lowercase();
+            if let Some(pos) = body_lower.find("url=") {
+                let rest = &target_body[pos + 4..];
+                let end = rest.find(['"', '\'', '>', ' ']).unwrap_or(rest.len());
+                let next = rest[..end].replace("&amp;", "&");
+                if let Some(p2) = next.find("ac_id=") {
+                    let digits: String = next[p2 + 6..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !digits.is_empty() {
+                        ac_id = digits;
+                    }
+                }
+                let candidate = if next.starts_with('/') {
+                    next
+                } else {
+                    format!("/{}", next.trim_start_matches("./"))
+                };
+                if !candidate.starts_with("/http") && candidate.len() < 240 && candidate != next_path {
+                    next_path = candidate;
+                    continue;
+                }
+            }
+            break;
+        }
+        if try_pc_fallback && parse_domain_select(&target_body).is_empty() {
+            let pc_path = format!("/srun_portal_pc?ac_id={}", if ac_id.is_empty() { "1" } else { &ac_id });
+            if let Ok((_, _, b2)) = self.portal_get(portal_url, &pc_path, 24576, 2000) {
+                if !parse_domain_select(&b2).is_empty() {
+                    target_body = b2;
+                }
+            }
+        }
+        (ac_id, target_body)
+    }
+
+    pub fn discover_isp_domains(&self, portal_url: &str, fallback_acid: &str) -> IspDiscovery {
+        let (host, _) = parse_portal_host_port(portal_url);
+        if host.is_empty() {
+            return IspDiscovery {
+                ac_id: fallback_acid.to_string(),
+                ..Default::default()
+            };
+        }
+        let ui = self.get_user_info(portal_url);
+        let active_domain = if ui.online && !ui.domain.trim().is_empty() {
+            normalize_domain_suffix(&ui.domain)
+        } else {
+            String::new()
+        };
+        let (ac_id, html) = self.fetch_portal_entry_html(portal_url, fallback_acid, true);
+        let options = parse_domain_select(&html);
+        IspDiscovery {
+            ac_id,
+            active_domain,
+            options,
+        }
+    }
+
     pub fn discover_ac_id(&self, portal_url: &str, fallback: &str, use_cache: bool) -> (String, String) {
         let (host, _) = parse_portal_host_port(portal_url);
         if host.is_empty() {
@@ -569,7 +794,6 @@ impl SrunClient {
                 return (cached, get_local_ip_toward(&host));
             }
         }
-        let mut ac_id = fallback.to_string();
         let mut ip = String::new();
         let extract_quoted_field = |text: &str, key: &str| -> Option<String> {
             let mut start = 0usize;
@@ -597,30 +821,8 @@ impl SrunClient {
             None
         };
 
-        if let Ok((_, _, body)) = self.portal_get(portal_url, "/", 4096, 2000) {
-            let mut target_body = body.clone();
-            // Follow HTML meta refresh (e.g. index_1.html -> /srun_portal_pc?ac_id=1&theme=ope)
-            if let Some(pos) = body.find("url=") {
-                let rest = &body[pos + 4..];
-                let end = rest.find(['"', '\'', '>', ' ']).unwrap_or(rest.len());
-                let next = rest[..end].replace("&amp;", "&");
-                if let Some(p2) = next.find("ac_id=") {
-                    let digits: String = next[p2 + 6..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                    if !digits.is_empty() {
-                        ac_id = digits;
-                    }
-                }
-                let next_path = if next.starts_with('/') {
-                    next
-                } else {
-                    format!("/{}", next.trim_start_matches("./"))
-                };
-                if !next_path.starts_with("/http") && next_path.len() < 200 {
-                    if let Ok((_, _, b2)) = self.portal_get(portal_url, &next_path, 16384, 2000) {
-                        target_body = b2;
-                    }
-                }
-            }
+        let (mut ac_id, target_body) = self.fetch_portal_entry_html(portal_url, fallback, false);
+        if !target_body.is_empty() {
             if let Some(pos) = target_body.find("ac_id=") {
                 let digits: String = target_body[pos + 6..].chars().take_while(|c| c.is_ascii_digit()).collect();
                 if !digits.is_empty() {
